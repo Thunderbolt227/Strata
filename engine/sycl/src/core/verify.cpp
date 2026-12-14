@@ -1115,6 +1115,13 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         }
     }
 
+    // The shared expert's fork (pre) and its join (post) share this one condition. It is off under
+    // STRATA_VERIFY_STEPPED: a stepped capture never records ev_join_, so a barrier on it in post() is rejected
+    // ("Event dependency from handler::depends_on does not correspond to a node within the graph").
+    const bool sh_fork = sh_stream_on() && !prof_on_ && !g_stepped &&
+                         sh_cs_ != &dpct::get_in_order_queue() &&
+                         ev_fork_ != nullptr && ev_join_ != nullptr;
+
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
@@ -1566,9 +1573,6 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             const char* e = std::getenv("STRATA_SH_FORK_LATE");
             return !e || e[0] != '0';
         }();
-        const bool sh_fork = sh_stream_on() && !prof_on_ && !g_stepped &&
-                             sh_cs_ != &dpct::get_in_order_queue() &&
-                             ev_fork_ != nullptr && ev_join_ != nullptr;
         const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
         dpct::queue_ptr sh_stream = sh_fork ? sh_cs_ : cs;
         if (sh_fork && !sh_fork_late) {
@@ -1803,11 +1807,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
             moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
-        // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
-        // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
-        if (sh_stream_on() && !prof_on_ &&
-            sh_cs_ != &dpct::get_in_order_queue() && ev_fork_ != nullptr &&
-            ev_join_ != nullptr) {
+        // join only when pre() forked (the shared `sh_fork` above record_window's lambdas)
+        if (sh_fork) {
             cs->ext_oneapi_submit_barrier({*ev_join_});
         }
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
@@ -2061,10 +2062,13 @@ bool Verifier::capture_segments(int T, std::string& err) try {
     namespace sx = sycl::ext::oneapi::experimental;
     auto close_segment = [&]() -> bool {
         dpct::experimental::command_graph_ptr gph = nullptr;
-        dpct::experimental::end_recording(cs_, &gph);
+        try { dpct::experimental::end_recording(cs_, &gph); }
+        catch (...) { delete gph; throw; }
         if (gph == nullptr) { err = "verify: segment capture produced no graph"; return false; }
-        seg_[T].push_back(new sx::command_graph<sx::graph_state::executable>(gph->finalize()));
-        delete gph;
+        std::unique_ptr<sx::command_graph<sx::graph_state::modifiable>> graph(gph);
+        auto exec = std::make_unique<sx::command_graph<sx::graph_state::executable>>(graph->finalize());
+        seg_[T].push_back(exec.get());
+        exec.release();
         return true;
     };
     auto boundary = [&](int64_t l, int grp, char kind) -> bool {
@@ -2093,8 +2097,18 @@ bool Verifier::capture_segments(int T, std::string& err) try {
         std::fprintf(stderr, "strata verify: the %d-token window as %zu graph segments\n", T, seg_[T].size());
     return true;
 }
-catch (sycl::exception const& exc) {
+catch (const std::exception& exc) {
+    // a failed capture must not leave cs_ recording (the next wait on it would std::terminate: "wait cannot be
+    // called for a queue which is recording to a command graph") or hooks pointing at this frame's lambdas
+    step_hook_ = nullptr;
+    step_hook2_ = nullptr;
     err = std::string("verify: segment capture: ") + exc.what();
+    dpct::experimental::command_graph_ptr partial = nullptr;
+    try { dpct::experimental::end_recording(cs_, &partial); }
+    catch (const std::exception& cleanup) { err += std::string("; end recording: ") + cleanup.what(); }
+    delete partial;
+    for (auto* exec : seg_[T]) delete exec;
+    seg_[T].clear(); seg_at_[T].clear(); seg_kind_[T].clear();
     return false;
 }
 
@@ -2481,7 +2495,13 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     // rows are in place) before launch.
     const bool stepped_run = g_stepped && !ar_on() && std::getenv("STRATA_VERIFY_EAGER") == nullptr && !seg_[T].empty();
     const bool stepped_ar = g_stepped && ar_on() && !(g_test_stall > 0 && windows + 1 == g_test_stall);
-    if (stepped_ar) {
+    // STRATA_VERIFY_NO_HOST=1: the host waits for the whole window, not per layer (see below)
+    static const bool no_host = [] { const char* v = std::getenv("STRATA_VERIFY_NO_HOST"); return v && *v && std::strcmp(v, "0") != 0; }();
+    // A complete host mirror under the device plan (--stream-experts, STRATA_VERIFY_DEVICE_PLAN=1, NO_HOST=1): not
+    // all-resident, so neither the ar_on() path nor the per-layer host loop below gathers the PLE rows, yet layer 1
+    // still copies T * N floats from h_ple_. Gather them here, before launch; there is no host flag to raise.
+    const bool mirror_no_host = no_host && device_plan_ && !stepped_run && !ar_on();
+    if (stepped_ar || mirror_no_host) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
@@ -2489,8 +2509,10 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
             _mm_sfence();
             ms_host += ms_since(tp);
         }
-        *(volatile uint32_t*) h_flag_ = 1;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (stepped_ar) {
+            *(volatile uint32_t*) h_flag_ = 1;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
     }
     dpct::err0 le = 0;
     if (stepped_run) {
@@ -2548,7 +2570,10 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                     while (!done.load(std::memory_order_acquire) && *(volatile uint32_t*) h_flagA_ != want)
                         std::this_thread::yield();
                     if (done.load(std::memory_order_acquire) && *(volatile uint32_t*) h_flagA_ != want) empty_plan();
-                    cs_->ext_oneapi_graph(*seg_[T][nxt]);   // flag A is up: its waits pass
+                    // flag A is up: its waits pass. A throw here must join the helper first: a joinable
+                    // std::thread destroyed during unwinding is std::terminate.
+                    try { cs_->ext_oneapi_graph(*seg_[T][nxt]); }
+                    catch (...) { th.join(); throw; }
                     submitted[nxt] = 1;
                     th.join();
                 } catch (const std::exception& e) { err = std::string("verify: pipelined serve: ") + e.what(); return false; }
@@ -2620,7 +2645,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     // memory are not reliably visible while the graph runs (measured: the ring is seen late or not at all),
     // so waiting on them per layer fails. STRATA_VERIFY_NO_HOST=1 waits for the whole window instead. Only for
     // an all-resident cache: a missed expert would leave the GPU waiting for a plan that never comes.
-    static const bool no_host = [] { const char* v = std::getenv("STRATA_VERIFY_NO_HOST"); return v && *v && std::strcmp(v, "0") != 0; }();
+    // (`no_host` is read above, where the complete-mirror path gathers its PLE rows before launch.)
     const int64_t steps = (le_ - lb_) * G;
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     if (stepped_run || stepped_ar) {
