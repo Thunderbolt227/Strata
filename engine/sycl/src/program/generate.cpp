@@ -774,6 +774,7 @@ struct Options {
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
+    int64_t root_role_token = -1;   // --root-role-token: the root checkpoint goes after the LEADING turns of this role (-1: the first turn)
     /// --serve: the token that opens a chat turn (<|im_start|>).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
     int64_t turn_token = 248045;
@@ -943,6 +944,9 @@ void usage() {
                  "  --turn-token ID      --serve: the token that opens a chat turn (default 248045, <|im_start|>)\n"
                  "  --tail-role-token ID --serve: a turn of this role right before the last turn is left out of\n"
                  "                       the conversation checkpoint (a trailing effort turn; default -1 = off)\n"
+                 "  --root-role-token ID --serve: the system-prompt root checkpoint goes after every leading turn of\n"
+                 "                       this role, not after the first turn (Qwen4's template opens with its own short\n"
+                 "                       effort/tools system turn before the client's; 8678 = system there; default -1 = off)\n"
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
                  "                       of the batched prompt path (default 64, 0 = off)\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
@@ -2155,6 +2159,7 @@ int main(int argc, char **argv) try {
         }
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
+        else if (a == "--root-role-token") o.root_role_token = std::atoll(next("--root-role-token"));
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(next("--short-read")));
@@ -12330,9 +12335,15 @@ int main(int argc, char **argv) try {
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
+                        // --root-role-token (opt-in): a template that renders the shared prefix as several turns of
+                        // one role (Qwen4: its own "Reasoning effort is set to ..." + tools system turn, then the
+                        // client's system prompt) gets its root after the last of them, not inside the first
+                        if (o.root_role_token >= 0 && i + 1 < n && ids[(size_t) i + 1] == o.root_role_token) continue;
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }
+            if (trace && root_at > 0)
+                std::fprintf(stderr, "strata trace: system-prompt root checkpoint at %lld\n", (long long) root_at);
             static const bool message_checkpoint = [] {
                 const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
                 return e != nullptr && std::atoi(e) != 0;
