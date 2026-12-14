@@ -10,6 +10,7 @@
 #include "strata/core/geometry.hpp"
 
 #include <climits>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -209,7 +210,10 @@ bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
         check the migrated code.
         */
         size_t free_b = 0, total_b = 0;
-        const bool want_vram = strata::core::kCompiledGeometry.n_embd != 2560 &&
+        // STRATA_EMBD_HOST=1: keep the table in pinned host memory even when VRAM has room. Decode gathers one row
+        // per token over PCIe; the VRAM it frees goes to the expert cache (Qwen4-35B-A3B on a 12 GB card: 515 MiB).
+        static const bool embd_host = [] { const char* v = std::getenv("STRATA_EMBD_HOST"); return v && v[0] == '1'; }();
+        const bool want_vram = !embd_host && strata::core::kCompiledGeometry.n_embd != 2560 &&
             (dpct::get_current_device().get_memory_info(free_b, total_b), free_b > bytes_ + (4ULL << 30));
         if (want_vram || DPCT_CHECK_ERROR(host_ = (void *)sycl::malloc_host(
                                  bytes_, dpct::get_in_order_queue())) != 0) {
